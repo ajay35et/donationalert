@@ -1,6 +1,6 @@
 // api/cashfree-webhook.js
 export const config = {
-  api: { bodyParser: false }   // raw body chahiye, Vercel ka auto-parse band karo
+  api: { bodyParser: false }, // raw body chahiye, Vercel ka auto-parse band karo
 };
 
 import crypto from 'crypto';
@@ -8,7 +8,7 @@ import { notifyDiscord } from './discord-notify.js';
 
 const SUPABASE_URL = process.env.SUPABASE_URL;
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const isTestMode    = process.env.PRODUCTION_MODE !== 'true';
+const isTestMode   = String(process.env.PRODUCTION_MODE || '').trim().toLowerCase() !== 'true';
 
 function getRawBody(req) {
   return new Promise((resolve, reject) => {
@@ -33,62 +33,83 @@ async function getDonation(order_id) {
     { headers: { apikey: SUPABASE_KEY, Authorization: `Bearer ${SUPABASE_KEY}` } }
   );
   const rows = await res.json();
-  return rows[0] || null;
+  return Array.isArray(rows) ? rows[0] || null : null;
 }
 
 async function updateDonation(order_id, fields) {
-  await fetch(
+  const res = await fetch(
     `${SUPABASE_URL}/rest/v1/donations?order_id=eq.${encodeURIComponent(order_id)}`,
     {
       method: 'PATCH',
       headers: {
-        'Content-Type': 'application/json',
-        apikey: SUPABASE_KEY,
-        Authorization: `Bearer ${SUPABASE_KEY}`,
-        Prefer: 'return=minimal',
+        'Content-Type':  'application/json',
+        apikey:          SUPABASE_KEY,
+        Authorization:   `Bearer ${SUPABASE_KEY}`,
+        Prefer:          'return=minimal',
       },
       body: JSON.stringify(fields),
     }
   );
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    console.error('[cashfree-webhook] Supabase update failed:', res.status, errText);
+  }
 }
 
 const SE_PROVIDER_LABELS = { cashfree: 'Cashfree' };
 
-// Strip our internal [TYPE] prefix and |MEDIA:<url> suffix before sending to
-// StreamElements — the Alert Box widget and its built-in Text-to-Speech both
-// read the raw `message` field literally, so they must only ever see the
-// donor's actual text. The full tagged version stays in Supabase; our own
-// /api/latest-audio endpoint reads it from there separately for the custom
-// voice-clip widget.
 function cleanMessageForSE(raw) {
   if (!raw) return '';
   return raw
-    .replace(/^\[[^\]]+\]\s*/, '')   // leading [AUDIO] / [TEXT] / [IMAGE / GIF] tag
-    .replace(/\|MEDIA:.+$/i, '')     // trailing |MEDIA:<url>
+    .replace(/^\[[^\]]+\]\s*/, '')
+    .replace(/\|MEDIA:.+$/i, '')
     .trim();
 }
 
 async function fireStreamElements({ name, email, amount, currency, message, orderId }) {
+  if (!process.env.SE_CHANNEL_ID || !process.env.SE_JWT_TOKEN) {
+    return {
+      ok: false,
+      data: { error: 'SE_CHANNEL_ID or SE_JWT_TOKEN missing in environment variables' },
+    };
+  }
+
   const res = await fetch(
     `https://api.streamelements.com/kappa/v2/tips/${process.env.SE_CHANNEL_ID}`,
     {
       method: 'POST',
       headers: {
-        'Content-Type': 'application/json',
-        Authorization: `Bearer ${process.env.SE_JWT_TOKEN}`,
+        'Content-Type':  'application/json',
+        Authorization:   `Bearer ${process.env.SE_JWT_TOKEN}`,
       },
       body: JSON.stringify({
-        user: { username: name, userId: `cashfree-${orderId}`, email },
+        user: {
+          username: name || 'Anonymous',
+          userId:   `cashfree-${orderId}`,
+          email:    email || 'donor@example.com',
+        },
         provider: SE_PROVIDER_LABELS.cashfree,
-        message: cleanMessageForSE(message) || 'Thanks for the tip!',
-        amount,
-        currency,
-        imported: 'true',
+        message:  cleanMessageForSE(message) || 'Thanks for the tip!',
+        amount:   Number(amount),
+        currency: currency || 'INR',
+        imported: true,
       }),
     }
   );
-  const data = await res.json();
-  return { ok: res.ok, data };
+
+  const rawText = await res.text();
+  let data;
+  try {
+    data = JSON.parse(rawText);
+  } catch {
+    data = { raw: rawText };
+  }
+
+  if (!res.ok) {
+    console.error(`[cashfree-webhook] SE API error (${res.status}):`, rawText);
+  }
+
+  return { ok: res.ok, status: res.status, data };
 }
 
 export default async function handler(req, res) {
@@ -99,23 +120,33 @@ export default async function handler(req, res) {
   const signature = req.headers['x-webhook-signature'];
 
   const secret = isTestMode
-    ? process.env.CASHFREE_SANDBOX_SECRET_KEY
+    ? (process.env.CASHFREE_SANDBOX_SECRET_KEY || process.env.CASHFREE_SECRET_KEY)
     : process.env.CASHFREE_SECRET_KEY;
 
   if (!secret || !timestamp || !signature || !verifySignature(rawBody, timestamp, signature, secret)) {
-    console.error('[cashfree-webhook] signature verification failed');
+    console.error(`[cashfree-webhook] signature verification failed (mode=${isTestMode ? 'sandbox' : 'production'})`);
     return res.status(401).json({ error: 'Invalid signature' });
   }
 
-  const payload = JSON.parse(rawBody);
+  let payload;
+  try {
+    payload = JSON.parse(rawBody);
+  } catch (err) {
+    console.error('[cashfree-webhook] invalid JSON:', err.message);
+    return res.status(400).json({ error: 'Invalid JSON' });
+  }
 
   if (payload.type !== 'PAYMENT_SUCCESS_WEBHOOK') {
     return res.status(200).json({ ok: true, ignored: payload.type });
   }
 
-  const order    = payload.data.order;
-  const orderId  = order.order_id;
-  const customer = payload.data.customer_details || {};
+  const order    = payload.data?.order;
+  const orderId  = order?.order_id;
+  const customer = payload.data?.customer_details || {};
+
+  if (!orderId) {
+    return res.status(200).json({ ok: true, note: 'missing order_id' });
+  }
 
   try {
     const donation = await getDonation(orderId);
@@ -124,9 +155,9 @@ export default async function handler(req, res) {
       return res.status(200).json({ ok: true, note: 'order not found, ignoring' });
     }
 
-    // Idempotency — already processed, don't fire twice
-    if (donation.status === 'paid') {
-      return res.status(200).json({ ok: true, note: 'already paid' });
+    // Idempotency — only skip if already paid AND SE alert already fired
+    if (donation.status === 'paid' && donation.se_fired) {
+      return res.status(200).json({ ok: true, note: 'already paid and SE fired' });
     }
 
     const result = {
@@ -134,7 +165,7 @@ export default async function handler(req, res) {
       currency: order.order_currency || 'INR',
       name:     customer.customer_name  || donation.customer_name,
       email:    customer.customer_email || donation.customer_email,
-      message:  payload.data.order?.order_tags?.message || donation.message,
+      message:  order.order_tags?.message || donation.message,
     };
 
     const se = await fireStreamElements({ ...result, orderId }).catch(err => ({ ok: false, data: { error: err.message } }));
@@ -157,12 +188,10 @@ export default async function handler(req, res) {
     }).catch(err => console.error('[cashfree-webhook] discord notify failed', err));
 
     console.log(`[cashfree-webhook] ${orderId} PAID — SE fired: ${se.ok}`);
-    return res.status(200).json({ ok: true });
+    return res.status(200).json({ ok: true, se_fired: se.ok });
 
   } catch (err) {
     console.error('[cashfree-webhook] error', err);
-    // Return 200 anyway so Cashfree doesn't retry-storm you for a transient bug —
-    // poll-payments cron will catch it as a fallback
     return res.status(200).json({ ok: false, error: err.message });
   }
 }
