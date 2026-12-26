@@ -180,7 +180,8 @@ export default async function handler(req, res) {
       se_response:    se.data,
     });
 
-    notifyDiscord({
+    // Await Discord notification so Vercel doesn't cut it off early
+    await notifyDiscord({
       name:     result.name,
       amount:   result.amount,
       currency: result.currency,
